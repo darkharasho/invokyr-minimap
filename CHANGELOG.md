@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.4
+- Floors show again. The scan only looked at a fixed list of floor layers, so floors on other layers (in many rooms and in the new event rooms from the 2026-12-03 update) were missed, and rooms showed as bare wall bits. The map now checks what players stand on and adds that layer to the scan, then rescans.
+- Tall rooms with a lot of stacked geometry no longer lose their floor: each floor ray keeps up to 96 surfaces instead of 16.
+- Built against the 2026-12-03 game update.
+
 ## 1.1.3
 - The map now updates when the level changes. Levels are swapped inside the same game scene (after the chessboard, for example), so the old map stayed up; now rooms that disappear or change are noticed and the map is rebuilt.
 

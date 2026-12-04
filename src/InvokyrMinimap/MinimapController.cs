@@ -25,6 +25,8 @@ namespace InvokyrMinimap
         private const float ReferenceHeight = 1080f;
         private const int CellsPerFrame = 400;
         private const float WallRadius = 0.22f;
+        // RaycastNonAlloc drops hits past the buffer, unsorted, so tall rooms with stacked geometry need room.
+        private const int RayHitCap = 96;
 
         private struct Shape
         {
@@ -106,6 +108,17 @@ namespace InvokyrMinimap
         private Il2CppSystem.Collections.Generic.List<PlayerEntity> _playerBuffer;
         private Il2CppStructArray<RaycastHit> _hits;
         private int _mask = -1;
+        private Il2CppStructArray<RaycastHit> _footHits;
+        private bool _learnNow;
+
+        // Layers that are never floor: players, monsters, pickups, triggers and effects.
+        private static readonly string[] NotFloorLayers =
+        {
+            "TransparentFX", "Ignore Raycast", "Water", "UI", "InteractableCollision", "Entity", "Entities",
+            "InteractableNoCollision", "MonsterDetection", "Occlusion", "DiceZone", "DeadPlayer", "GameMaster",
+            "VineCollision", "Props", "GammaCalibration", "TVGhost", "IconCapture",
+        };
+        private int _notFloorMask = -1;
         private Dot _me;
         private bool _active;
         private bool _big;
@@ -174,6 +187,7 @@ namespace InvokyrMinimap
                 _nextRoomRefresh = Time.unscaledTime + 2f;
                 _rooms = ReadRooms();
                 CheckForLevelSwap();
+                _learnNow = true;
             }
 
             _players.Clear();
@@ -216,7 +230,10 @@ namespace InvokyrMinimap
                 if (visual != null && (visual.position - p).sqrMagnitude > 16f)
                     Diagnose($"'{dot.Name}' body is over 4 m from its root");
                 AddPlayer(dot);
+                if (_learnNow && dot.Alive)
+                    LearnFloorLayer(player, p);
             }
+            _learnNow = false;
 
             foreach (var room in _rooms)
             {
@@ -269,6 +286,56 @@ namespace InvokyrMinimap
             }
             f.y = 0f;
             return f.sqrMagnitude > 1e-6f ? f.normalized : Vector3.forward;
+        }
+
+        // New maps can put their floors on a layer the scan doesn't use. Whatever a player stands on is floor, so
+        // its layer joins the scan mask (unless it's a prop or entity layer) and the seen rooms are scanned again.
+        private void LearnFloorLayer(PlayerEntity player, Vector3 p)
+        {
+            if (_notFloorMask == -1)
+            {
+                _notFloorMask = 0;
+                foreach (var name in NotFloorLayers)
+                {
+                    var l = LayerMask.NameToLayer(name);
+                    if (l >= 0)
+                        _notFloorMask |= 1 << l;
+                }
+            }
+            _footHits ??= new Il2CppStructArray<RaycastHit>(32);
+            var n = Physics.RaycastNonAlloc(new Ray(p + Vector3.up * 0.5f, Vector3.down), _footHits, 1.5f, Physics.AllLayers, QueryTriggerInteraction.Ignore);
+            var best = -1;
+            var bestDist = float.MaxValue;
+            var skipped = -1;
+            var root = player.transform;
+            for (var i = 0; i < n; i++)
+            {
+                var hit = _footHits[i];
+                if (hit.normal.y < 0.7f || hit.distance >= bestDist || hit.collider == null || hit.collider.transform.IsChildOf(root))
+                    continue;
+                var layer = hit.collider.gameObject.layer;
+                if ((_notFloorMask & (1 << layer)) != 0)
+                {
+                    skipped = layer;
+                    continue;
+                }
+                best = layer;
+                bestDist = hit.distance;
+            }
+            if (best < 0)
+            {
+                if (skipped >= 0)
+                    Diagnose($"a player stands on layer '{LayerMask.LayerToName(skipped)}', which the map leaves out");
+                return;
+            }
+            var mask = Mask();
+            if ((mask & (1 << best)) != 0)
+                return;
+            _mask = mask | (1 << best);
+            Plugin.Log.LogInfo($"Minimap: floor on layer '{LayerMask.LayerToName(best)}' ({best}) wasn't scanned; added it and rescanning");
+            _queued.Clear();
+            _jobs.Clear();
+            _grid.Clear();
         }
 
         // Levels swap inside the same scene: when rooms disappear, change shape or rebuild their content, the map
@@ -376,7 +443,7 @@ namespace InvokyrMinimap
         {
             if (!_active)
                 return;
-            _hits ??= new Il2CppStructArray<RaycastHit>(16);
+            _hits ??= new Il2CppStructArray<RaycastHit>(RayHitCap);
             var budget = CellsPerFrame;
             while (budget > 0 && _jobs.Count > 0)
             {
@@ -443,6 +510,8 @@ namespace InvokyrMinimap
                 return;
             var top = b.MaxY + 0.1f;
             var n = Physics.RaycastNonAlloc(new Ray(new Vector3(x, top, z), Vector3.down), _hits, top - b.MinY + 1f, Mask(), QueryTriggerInteraction.Ignore);
+            if (n >= RayHitCap)
+                Diagnose($"room {job.Room.Id}: a floor ray hit {n} surfaces, some may be missing");
             var start = job.Ys.Count;
             var lowest = float.MaxValue;
             var near = float.MaxValue;
